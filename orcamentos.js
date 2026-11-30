@@ -876,7 +876,10 @@ IMPORTANTE: preencha "data" em TODO segmento sempre que o documento permitir —
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: getModel(),
-          max_tokens: 1024,
+          // Passagem com vários trechos/conexões (ida+volta) pode gerar um JSON grande —
+          // 1024 corta a resposta no meio em bilhetes complexos (ex: LATAM com conexão em
+          // cada perna) e a extração falhava com "Resposta inesperada da IA".
+          max_tokens: 2048,
           system: [{ type: "text", text: instrucoes, cache_control: { type: "ephemeral" } }],
           messages: [{
             role: "user",
