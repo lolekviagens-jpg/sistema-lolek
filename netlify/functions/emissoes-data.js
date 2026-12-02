@@ -99,6 +99,7 @@ const CLIENTE_CAMPOS = ["nome", "nascimento", "rg", "cpf", "passaporte", "venc_p
 const AÇÕES_QUE_PRECISAM_LOGIN = new Set([
   "criar_emissao", "editar_emissao", "excluir_emissao", "excluir_produto", "criar_fornecedor",
   "diagnosticar_versoes_antigas", "corrigir_origem_lead", "reconciliar_convencao",
+  "juntar_fornecedores",
 ]);
 
 const TIPO_LABEL = {
@@ -417,6 +418,52 @@ async function executarAcao(action, data, secretKey, sessao) {
       return resultado;
     }
 
+    // Junta cadastros repetidos do mesmo fornecedor: passa vendas, lançamentos, pagamentos e
+    // apelidos pro cadastro que fica. Os repetidos NÃO são apagados, só desativados e marcados
+    // com "[juntado" (o seletor da Nova Emissão esconde só esses). Devolve os ids movidos, pra
+    // dar pra desfazer. Pode rodar de novo com segurança se parar no meio.
+    case "juntar_fornecedores": {
+      if (!sessao.admin) throw new Error("Só a administradora pode fazer isso.");
+      const manter = data.manter_id;
+      const remover = (data.remover_ids || []).filter((id) => id !== manter);
+      if (!manter || remover.length === 0) throw new Error("manter_id e remover_ids são obrigatórios");
+      const uuid = /^[0-9a-f-]{36}$/i;
+      if (![manter, ...remover].every((id) => uuid.test(id))) throw new Error("id inválido");
+      const lista = "in.(" + remover.join(",") + ")";
+
+      const achados = await supabaseRest("/fornecedores?id=in.(" + [manter, ...remover].join(",") + ")&select=*", "GET", secretKey);
+      if (!achados || achados.length !== remover.length + 1) throw new Error("Algum fornecedor não foi encontrado");
+      const oficial = achados.find((f) => f.id === manter);
+      const nome = data.nome || oficial.nome;
+
+      const movidos = {};
+      for (const tabela of ["venda_emissoes_produtos", "financeiro_lancamentos", "fornecedor_pagamentos", "fornecedor_aliases"]) {
+        const rows = await supabaseRest("/" + tabela + "?fornecedor_id=" + lista + "&select=id,fornecedor_id", "PATCH", secretKey, { fornecedor_id: manter });
+        movidos[tabela] = (rows || []).map((r) => r.id);
+      }
+
+      // Passagens guardam também o fornecedor de cada trecho dentro de "dados".
+      const passagens = await supabaseRestPaginado("/venda_emissoes_produtos?tipo=eq.passagem&select=id,dados&order=id.asc", secretKey);
+      movidos.dados_trechos = [];
+      for (const p of passagens || []) {
+        const antes = JSON.stringify(p.dados || {});
+        let depois = antes;
+        remover.forEach((id) => { depois = depois.split(id).join(manter); });
+        if (depois === antes) continue;
+        await supabaseRest("/venda_emissoes_produtos?id=eq." + p.id, "PATCH", secretKey, { dados: JSON.parse(depois) });
+        movidos.dados_trechos.push(p.id);
+      }
+
+      if (nome !== oficial.nome) await supabaseRest("/fornecedores?id=eq." + manter, "PATCH", secretKey, { nome });
+      for (const f of achados.filter((x) => x.id !== manter)) {
+        await supabaseRest("/fornecedores?id=eq." + f.id, "PATCH", secretKey, {
+          ativo: false, observacoes: "[juntado em " + nome + "] " + (f.observacoes || ""),
+        });
+      }
+      await registrarAtividade(secretKey, { usuarioNome, acao: "editar", area: "fornecedor", descricao: "Fornecedores juntados em " + nome, registroId: manter });
+      return { ok: true, nome, movidos };
+    }
+
     // Só nome/id (sem CNPJ nem nada sensível) — pra popular o seletor de empresa numa
     // venda marcada como Corporativo, sem exigir a senha do Portal Corporativo
     // (empresas-admin.js) só pra isso.
@@ -503,6 +550,18 @@ async function criarEmissao(data, secretKey, opcoes) {
       }
     }
 
+    // Nomes dos fornecedores — coluna MILHEIRO da planilha. Falha aqui só deixa a coluna vazia.
+    const fornecedorNomePorId = new Map();
+    const idsFornecedores = [...new Set(produtos.flatMap(idsFornecedoresDoProduto))];
+    if (idsFornecedores.length > 0) {
+      try {
+        const rows = await supabaseRest("/fornecedores?id=in.(" + idsFornecedores.map(encodeURIComponent).join(",") + ")&select=id,nome", "GET", secretKey);
+        (rows || []).forEach((f) => fornecedorNomePorId.set(f.id, (f.nome || "").trim()));
+      } catch (err) {
+        console.error("[emissoes-data] falha ao buscar fornecedores pro backup da planilha:", err.message);
+      }
+    }
+
     // "new Date().toISOString()" pega a data em UTC — à noite no Brasil (UTC-3) o UTC já
     // virou o dia seguinte, então uma venda feita às 21h de um dia era gravada com a data
     // de amanhã. Desconta o fuso antes de cortar pra data (Fortaleza é UTC-3 o ano todo,
@@ -572,7 +631,7 @@ async function criarEmissao(data, secretKey, opcoes) {
         const pax = passageirosCriados.find((p) => p.id === id);
         return pax && clienteNomePorId.get(pax.cliente_id);
       }).filter(Boolean).join(" / ");
-      const enviou = await enviarParaPlanilhaBackup(montarLinhaBackup(emissao, prod, produtoCriado, nomesPaxProduto));
+      const enviou = await enviarParaPlanilhaBackup(montarLinhaBackup(emissao, prod, produtoCriado, nomesPaxProduto, fornecedorNomePorId));
       if (!enviou) planilhaOk = false;
 
       // Venda corporativa com empresa selecionada: cria automaticamente o registro
@@ -745,7 +804,14 @@ function extrairReservaCompanhia(prod) {
   return { saida, companhia, reserva };
 }
 
-function montarLinhaBackup(emissao, prod, produtoCriado, nomesPax) {
+// Fornecedor principal + o de cada trecho (passagem com trechos comprados separado), sem repetir.
+function idsFornecedoresDoProduto(prod) {
+  const trechos = (prod.dados && Array.isArray(prod.dados.trechos)) ? prod.dados.trechos : [];
+  const ids = [prod.fornecedor_id, ...trechos.map((t) => t && t.financeiro && t.financeiro.fornecedor_id)];
+  return [...new Set(ids.filter(Boolean))];
+}
+
+function montarLinhaBackup(emissao, prod, produtoCriado, nomesPax, fornecedorNomePorId) {
   const { saida, companhia, reserva } = extrairReservaCompanhia(prod);
   const primeiraForma = (prod.pagamentos && prod.pagamentos[0] && prod.pagamentos[0].forma) || prod.forma_pagamento;
 
@@ -760,7 +826,7 @@ function montarLinhaBackup(emissao, prod, produtoCriado, nomesPax) {
     saida,
     destino: emissao.destino || "",
     companhia,
-    milheiro: "", // fornecedor vira nome só via join — não vale o custo extra aqui, fica em branco
+    milheiro: [...new Set(idsFornecedoresDoProduto(prod).map((id) => fornecedorNomePorId.get(id)).filter(Boolean))].join(" / "),
     reserva,
     forma: FORMA_PAG_LABEL[primeiraForma] || primeiraForma || "",
     taxaEmbarque: prod.tipo === "passagem" ? ((prod.dados || {}).taxa_embarque || "") : "",

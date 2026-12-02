@@ -628,7 +628,8 @@
 
   function montarOptionsFornecedor(selectedId) {
     return '<option value="">— Nenhum —</option>' +
-      fornecedoresCache.map((f) => `<option value="${escHtml(f.id)}" ${f.id === selectedId ? "selected" : ""}>${escHtml(f.nome)}</option>`).join("") +
+      // Cadastros repetidos já juntados em outro (ver juntar_fornecedores) não aparecem.
+      fornecedoresCache.filter((f) => !(f.ativo === false && (f.observacoes || "").startsWith("[juntado"))).map((f) => `<option value="${escHtml(f.id)}" ${f.id === selectedId ? "selected" : ""}>${escHtml(f.nome)}</option>`).join("") +
       '<option value="__novo__">+ Novo fornecedor...</option>';
   }
 
