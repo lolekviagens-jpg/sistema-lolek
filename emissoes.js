@@ -372,7 +372,8 @@
       corpo.querySelectorAll("[data-emi-dup-apagar]").forEach((btn) => btn.addEventListener("click", async () => {
         if (!confirm("Apagar esta emissão definitivamente? Remove todos os produtos dela e o lançamento no Financeiro. NÃO dá pra desfazer.")) return;
         try {
-          await chamarEmissoes("excluir_emissao", { id: btn.dataset.emiDupApagar });
+          const resultado = await chamarEmissoes("excluir_emissao", { id: btn.dataset.emiDupApagar });
+          if (resultado && resultado.aviso) alert("⚠ " + resultado.aviso);
           await verificarVersoesDuplicadas();
           await carregarListaEmissoes();
           renderListaEmissoes();
@@ -1632,7 +1633,16 @@
     renderPassageiros(); renderProdutos();
   }
 
+  // Trava de duplo clique: cobre o salvamento inteiro, desde antes de gravar os telefones.
+  let salvandoEmissao = false;
   async function salvarEmissao() {
+    if (salvandoEmissao) return;
+    salvandoEmissao = true;
+    try { await executarSalvarEmissao(); }
+    finally { salvandoEmissao = false; }
+  }
+
+  async function executarSalvarEmissao() {
     const payload = coletarPayload();
     if (payload.passageiros.length === 0) { alert("Adicione ao menos um passageiro."); return; }
     if (payload.produtos.length === 0) { alert("Adicione ao menos um produto."); return; }
@@ -2545,9 +2555,10 @@
   async function excluirEmissao(id) {
     if (!confirm("Excluir esta viagem e todos os produtos/lançamentos financeiros ligados a ela?")) return;
     try {
-      await chamarEmissoes("excluir_emissao", { id });
+      const resultado = await chamarEmissoes("excluir_emissao", { id });
       await carregarListaEmissoes();
       renderListaEmissoes();
+      if (resultado && resultado.aviso) alert("⚠ " + resultado.aviso);
     } catch (err) {
       alert("Erro ao excluir: " + err.message);
     }
@@ -2556,9 +2567,10 @@
   async function excluirProduto(id) {
     if (!confirm("Excluir este produto? Isso também remove o lançamento financeiro gerado por ele.")) return;
     try {
-      await chamarEmissoes("excluir_produto", { id });
+      const resultado = await chamarEmissoes("excluir_produto", { id });
       await carregarListaEmissoes();
       renderListaEmissoes();
+      if (resultado && resultado.aviso) alert("⚠ " + resultado.aviso);
     } catch (err) {
       alert("Erro ao excluir: " + err.message);
     }

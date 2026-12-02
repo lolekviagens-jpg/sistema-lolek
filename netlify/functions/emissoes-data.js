@@ -118,6 +118,10 @@ const TIPO_LABEL = {
   outro:               "Outro / Diversos",
 };
 
+// Avisos mostrados na tela quando a planilha de backup não confirma a mudança.
+const AVISO_PLANILHA_REMOCAO = "O sistema salvou, mas a planilha PASSAGENS EMITIDAS não confirmou a remoção da linha antiga. Confira se ela ficou repetida ou sobrando.";
+const AVISO_PLANILHA_ENVIO = "O sistema salvou, mas a planilha PASSAGENS EMITIDAS não confirmou a inclusão da venda. Confira se ela está lá.";
+
 const FORMA_PAG_LABEL = { pix: "Pix", sumup: "Sumup", valepay: "Valepay", faturado: "Faturado" };
 
 exports.handler = async (event) => {
@@ -192,7 +196,7 @@ async function executarAcao(action, data, secretKey, sessao) {
       // montar a chave de busca. Sem isso, toda exclusão deixava a linha pra sempre na
       // planilha (ela nunca soube que a venda tinha sido apagada), inflando o total dela
       // acima do Dashboard com o tempo.
-      await removerVersaoAntigaDaPlanilha(data.id, secretKey);
+      const removeuDaPlanilha = await removerVersaoAntigaDaPlanilha(data.id, secretKey);
       const produtos = await supabaseRest(
         "/venda_emissoes_produtos?emissao_id=eq." + encodeURIComponent(data.id) + "&select=id",
         "GET", secretKey
@@ -206,7 +210,7 @@ async function executarAcao(action, data, secretKey, sessao) {
       }
       await supabaseRest("/venda_emissoes?id=eq." + encodeURIComponent(data.id), "DELETE", secretKey);
       await registrarAtividade(secretKey, { usuarioNome, acao: "excluir", area: "emissao", descricao: "Emissão excluída", registroId: data.id });
-      return { ok: true };
+      return { ok: true, aviso: removeuDaPlanilha ? null : AVISO_PLANILHA_REMOCAO };
     }
 
     case "editar_emissao": {
@@ -219,13 +223,16 @@ async function executarAcao(action, data, secretKey, sessao) {
         "/venda_emissoes?id=eq." + encodeURIComponent(data.id) + "&select=criado_em",
         "GET", secretKey
       );
+      // Segundo envio da mesma edição (duplo clique ou nova tentativa depois de um timeout):
+      // a versão antiga já foi trocada, então continuar aqui criaria a venda em dobro.
+      if (!antiga) throw new Error("Esta venda já foi alterada ou excluída. Clique em Atualizar na aba Emissões e confira antes de salvar de novo.");
 
       // Remove da planilha de backup as linhas da versão que vai ser substituída (pelo
       // "excluir_correspondente" do Apps Script — casa por nome+reserva+valor) ANTES de
       // criar a versão corrigida, pra ela não ficar esquecida lá com dado desatualizado
       // (foi o que aconteceu quando corrigimos a data de umas vendas direto no banco e a
       // planilha nunca soube da correção).
-      await removerVersaoAntigaDaPlanilha(data.id, secretKey);
+      const removeuDaPlanilha = await removerVersaoAntigaDaPlanilha(data.id, secretKey);
 
       // Cria a versão nova primeiro; só apaga a antiga depois de confirmar sucesso — se a
       // criação falhar no meio do caminho (criarEmissao já reverte o que criou), a emissão
@@ -234,7 +241,7 @@ async function executarAcao(action, data, secretKey, sessao) {
       // pularSyncCorporativo continua pulando só o Portal Corporativo, que não deve
       // receber um segundo registro numa edição (o da venda original já está lá).
       const resultado = await criarEmissao(data, secretKey, {
-        criadoEm: antiga && antiga.criado_em,
+        criadoEm: antiga.criado_em,
         pularSyncCorporativo: true,
       });
       await registrarAtividade(secretKey, {
@@ -263,7 +270,12 @@ async function executarAcao(action, data, secretKey, sessao) {
         avisoLimpeza = "A edição foi salva, mas a versão antiga (id " + data.id + ") não pôde ser removida automaticamente — pode ter ficado duplicada. Vá em Emissões → Por viagem e exclua a versão antiga manualmente.";
       }
 
-      return { ...resultado, aviso: avisoLimpeza };
+      const avisos = [
+        avisoLimpeza,
+        removeuDaPlanilha ? null : AVISO_PLANILHA_REMOCAO,
+        resultado.aviso,
+      ].filter(Boolean);
+      return { ...resultado, aviso: avisos.join("\n\n") || null };
     }
 
     case "excluir_produto": {
@@ -276,7 +288,7 @@ async function executarAcao(action, data, secretKey, sessao) {
 
       // Mesmo motivo do excluir_emissao — sem isso, a linha desse produto ficava pra
       // sempre na planilha de backup mesmo depois de excluído do sistema.
-      await removerProdutoDaPlanilha(produto, secretKey);
+      const removeuDaPlanilha = await removerProdutoDaPlanilha(produto, secretKey);
 
       await supabaseRest("/financeiro_lancamentos?emissao_produto_id=eq." + encodeURIComponent(data.id), "DELETE", secretKey);
       await supabaseRest("/venda_emissoes_produtos?id=eq." + encodeURIComponent(data.id), "DELETE", secretKey);
@@ -291,7 +303,7 @@ async function executarAcao(action, data, secretKey, sessao) {
         await supabaseRest("/venda_emissoes?id=eq." + encodeURIComponent(produto.emissao_id), "DELETE", secretKey);
       }
       await registrarAtividade(secretKey, { usuarioNome, acao: "excluir", area: "emissao", descricao: "Produto excluído da emissão", registroId: data.id });
-      return { ok: true };
+      return { ok: true, aviso: removeuDaPlanilha ? null : AVISO_PLANILHA_REMOCAO };
     }
 
     // Correção rápida da origem do lead de UM produto já lançado — sem recriar a emissão
@@ -442,6 +454,7 @@ async function criarEmissao(data, secretKey, opcoes) {
   // produto deixou a emissão e o 1º produto já salvos, e o reenvio criou tudo de novo).
   const clientesCriadosNestaChamada = [];
   const produtosCriados = [];
+  let planilhaOk = true;
   let emissaoCriada = null;
 
   try {
@@ -559,7 +572,8 @@ async function criarEmissao(data, secretKey, opcoes) {
         const pax = passageirosCriados.find((p) => p.id === id);
         return pax && clienteNomePorId.get(pax.cliente_id);
       }).filter(Boolean).join(" / ");
-      await enviarParaPlanilhaBackup(montarLinhaBackup(emissao, prod, produtoCriado, nomesPaxProduto));
+      const enviou = await enviarParaPlanilhaBackup(montarLinhaBackup(emissao, prod, produtoCriado, nomesPaxProduto));
+      if (!enviou) planilhaOk = false;
 
       // Venda corporativa com empresa selecionada: cria automaticamente o registro
       // correspondente no Portal Corporativo (aba Empresas), pra não precisar cadastrar
@@ -623,7 +637,7 @@ async function criarEmissao(data, secretKey, opcoes) {
       }
     }
 
-    return { emissao: emissaoCriada, passageiros: passageirosCriados, produtos: produtosCriados };
+    return { emissao: emissaoCriada, passageiros: passageirosCriados, produtos: produtosCriados, aviso: planilhaOk ? null : AVISO_PLANILHA_ENVIO };
   } catch (err) {
     await reverterEmissaoParcial(emissaoCriada, produtosCriados, clientesCriadosNestaChamada, secretKey);
     throw err;
@@ -769,24 +783,38 @@ function comLimiteDeTempo(promessa, ms, contexto) {
   const cronometro = new Promise((resolve) => {
     setTimeout(() => {
       console.error("[emissoes-data] " + contexto + " passou de " + ms + "ms — seguindo sem esperar.");
-      resolve();
+      resolve(null);
     }, ms);
   });
   return Promise.race([promessa, cronometro]);
 }
 
+// Resposta nula = estourou o tempo. Também falha se o Google devolver página de erro (HTML),
+// erro HTTP ou um JSON dizendo que não deu certo.
+function planilhaConfirmou(resp) {
+  if (!resp || resp.status >= 400) return false;
+  const corpo = String(resp.corpo || "").trim();
+  if (corpo.startsWith("<")) return false;
+  try {
+    const j = JSON.parse(corpo);
+    return !(j && (j.ok === false || j.error || j.erro));
+  } catch { return true; } // texto simples
+}
+
+// As funções abaixo devolvem true/false e nunca lançam erro.
 async function enviarParaPlanilhaBackup(linha) {
   const url = process.env.PLANILHA_BACKUP_URL;
-  if (!url) return; // backup não configurado — segue normalmente
+  if (!url) return true; // backup não configurado — segue normalmente
   try {
     // GET, não POST: nesta conta do Google, o redirecionamento do Apps Script Web App só
     // aceita GET/HEAD até o ponto de execução real (POST dá 405 antes do script rodar,
     // confirmado testando manualmente) — os dados vão como parâmetro "dados" na URL.
     const urlComDados = new URL(url);
     urlComDados.searchParams.set("dados", JSON.stringify(linha));
-    await comLimiteDeTempo(getSeguindoRedirect(urlComDados.toString()), 6000, "envio pra planilha de backup");
+    return planilhaConfirmou(await comLimiteDeTempo(getSeguindoRedirect(urlComDados.toString()), 6000, "envio pra planilha de backup"));
   } catch (err) {
     console.error("[emissoes-data] falha ao espelhar na planilha de backup:", err.message);
+    return false;
   }
 }
 
@@ -794,14 +822,15 @@ async function enviarParaPlanilhaBackup(linha) {
 // (ação "excluir_correspondente", já existente no script — apaga só a PRIMEIRA que bater).
 async function excluirLinhaBackup(chave) {
   const url = process.env.PLANILHA_BACKUP_URL;
-  if (!url) return;
+  if (!url) return true;
   try {
     const urlComDados = new URL(url);
     urlComDados.searchParams.set("acao", "excluir_correspondente");
     urlComDados.searchParams.set("dados", JSON.stringify(chave));
-    await comLimiteDeTempo(getSeguindoRedirect(urlComDados.toString()), 6000, "remoção de linha antiga na planilha de backup");
+    return planilhaConfirmou(await comLimiteDeTempo(getSeguindoRedirect(urlComDados.toString()), 6000, "remoção de linha antiga na planilha de backup"));
   } catch (err) {
     console.error("[emissoes-data] falha ao remover linha antiga da planilha de backup:", err.message);
+    return false;
   }
 }
 
@@ -810,7 +839,7 @@ async function excluirLinhaBackup(chave) {
 // com o join de venda_emissoes_passageiros (diferente de removerVersaoAntigaDaPlanilha, que
 // já tem a emissão inteira carregada). Nunca lança erro.
 async function removerProdutoDaPlanilha(prod, secretKey) {
-  if (!process.env.PLANILHA_BACKUP_URL) return;
+  if (!process.env.PLANILHA_BACKUP_URL) return true;
   try {
     let nomesPax = "";
     if (Array.isArray(prod.passageiro_ids) && prod.passageiro_ids.length > 0) {
@@ -826,9 +855,10 @@ async function removerProdutoDaPlanilha(prod, secretKey) {
       }
     }
     const { reserva } = extrairReservaCompanhia(prod);
-    await excluirLinhaBackup({ nome: nomesPax, reserva: reserva || "", valorTotal: prod.valor_venda || "" });
+    return await excluirLinhaBackup({ nome: nomesPax, reserva: reserva || "", valorTotal: prod.valor_venda || "" });
   } catch (err) {
     console.error("[emissoes-data] falha ao remover produto da planilha de backup:", err.message);
+    return false;
   }
 }
 
@@ -837,14 +867,14 @@ async function removerProdutoDaPlanilha(prod, secretKey) {
 // antigo (errado) pra sempre, já que a edição não sabe "atualizar" uma linha, só apagar e
 // criar de novo. Nunca lança erro: falha aqui não pode impedir a edição de ser salva.
 async function removerVersaoAntigaDaPlanilha(emissaoId, secretKey) {
-  if (!process.env.PLANILHA_BACKUP_URL) return;
+  if (!process.env.PLANILHA_BACKUP_URL) return true;
   try {
     const [antiga] = await supabaseRest(
       "/venda_emissoes?id=eq." + encodeURIComponent(emissaoId) +
         "&select=venda_emissoes_passageiros(*),venda_emissoes_produtos(*)",
       "GET", secretKey
     );
-    if (!antiga) return;
+    if (!antiga) return true;
 
     const idsClientesUnicos = [...new Set((antiga.venda_emissoes_passageiros || []).map((p) => p.cliente_id).filter(Boolean))];
     const clienteNomePorId = new Map();
@@ -856,7 +886,7 @@ async function removerVersaoAntigaDaPlanilha(emissaoId, secretKey) {
     // Em paralelo (não um await por produto) — cada remoção já tem seu próprio limite de
     // tempo (comLimiteDeTempo dentro de excluirLinhaBackup), então rodar em sequência só
     // multiplicaria essa espera por produto sem necessidade (são remoções independentes).
-    await Promise.all((antiga.venda_emissoes_produtos || []).map((prod) => {
+    const removidas = await Promise.all((antiga.venda_emissoes_produtos || []).map((prod) => {
       const nomesPax = (prod.passageiro_ids || [])
         .map((paxId) => {
           const pax = (antiga.venda_emissoes_passageiros || []).find((p) => p.id === paxId);
@@ -867,8 +897,10 @@ async function removerVersaoAntigaDaPlanilha(emissaoId, secretKey) {
       const { reserva } = extrairReservaCompanhia(prod);
       return excluirLinhaBackup({ nome: nomesPax || "", reserva: reserva || "", valorTotal: prod.valor_venda || "" });
     }));
+    return removidas.every(Boolean);
   } catch (err) {
     console.error("[emissoes-data] falha ao limpar versão antiga na planilha de backup (emissão " + emissaoId + "):", err.message);
+    return false;
   }
 }
 
@@ -884,7 +916,7 @@ function getSeguindoRedirect(urlStr, redirectsRestantes) {
       }
       let chunks = "";
       res.on("data", (c) => (chunks += c));
-      res.on("end", () => resolve(chunks));
+      res.on("end", () => resolve({ status: res.statusCode, corpo: chunks }));
     });
     req.on("error", reject);
     req.end();
